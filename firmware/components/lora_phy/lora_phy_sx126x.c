@@ -22,8 +22,23 @@
 #define RX_PIN 32    // RX
 #define TX_PIN 33    // TX
 
+#define LORA_SF 0x07   // SF7               13-47
+#define LORA_BW 0x04   // 125 kHz
+#define LORA_CR 0x01   // 4/5
+#define LORA_LDRO 0x00 // off
+
+#define LORA_PREAMBLE 12       // symbols           13-66
+#define LORA_HDR_EXPLICIT 0x00 // explicit header
+#define LORA_CRC_ON 0x01
+#define LORA_IQ_STANDARD 0x00
+
+#define CMD_SET_MOD_PARAMS 0x8B
+#define CMD_SET_PKT_PARAMS 0x8C
+
 #define TIMEOUT_BUSY_MS 100
-#define SPI_CLOCK_HZ 1000000 // 1 Mhz
+#define SPI_CLOCK_HZ 1000000     // 1 Mhz
+#define LORA_FREQ_HZ 868100000UL // 868.1Mhz
+#define XTAL_HZ 32000000ULL
 
 #define CMD_GET_STATUS 0xC0
 #define CMD_READ_REG 0x1D
@@ -38,6 +53,26 @@
 #define CMD_SET_PKT_PARAMS 0x8C
 #define CMD_SET_BUF_BASE 0x8F
 #define CMD_SET_DIO_IRQ 0x08
+
+#define CMD_SET_PACKET_TYPE 0x8A
+#define CMD_GET_PACKET_TYPE 0x11
+#define PACKET_TYPE_LORA 0x01
+
+#define CMD_CALIBRATE_IMAGE 0x98
+#define CMD_GET_DEVICE_ERRORS 0x17
+#define CMD_CLEAR_DEVICE_ERRORS 0x07
+#define IMG_CALIB_ERR_BIT (1u << 4)
+
+#define IRQ_TX_DONE (1u << 0)
+#define IRQ_RX_DONE (1u << 1)
+#define IRQ_HEADER_ERR (1u << 5)
+#define IRQ_CRC_ERR (1u << 6)
+#define IRQ_TIMEOUT (1u << 9)
+#define IRQ_MASK_ALL                                                           \
+  (IRQ_TX_DONE | IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_TIMEOUT)
+
+#define REG_TX_CLAMP_CONFIG 0x08D8
+#define TX_CLAMP_MASK 0x1E // bits 4-1
 
 static spi_device_handle_t radio;
 static const char *TAG = "lora_phy";
@@ -247,6 +282,96 @@ esp_err_t lora_phy_set_standby(uint8_t cfg) {
   return cmd_write(CMD_SET_STANDBY, &cfg, 1);
 }
 
+// Config seq
+
+static esp_err_t set_packet_type(uint8_t type) {
+  return cmd_write(CMD_SET_PACKET_TYPE, &type, 1);
+}
+
+static esp_err_t get_packet_type(uint8_t *type) {
+  return cmd_read(CMD_GET_PACKET_TYPE, NULL, 0, type, 1);
+}
+
+static esp_err_t calibrate_image(uint8_t freq1, uint8_t freq2) {
+  uint8_t a_freq[2] = {freq1, freq2};
+  return cmd_write(CMD_CALIBRATE_IMAGE, a_freq, 2);
+}
+
+static esp_err_t get_device_errors(uint16_t *errors) {
+  uint8_t a_error[2];
+  esp_err_t err = cmd_read(CMD_GET_DEVICE_ERRORS, NULL, 0, a_error, 2);
+  if (err == ESP_OK) {
+    *errors = ((uint16_t)a_error[0] << 8) | a_error[1]; // OpError 13-85
+  }
+  return err;
+}
+
+static esp_err_t clear_device_errors(void) {
+  uint8_t a_error[2] = {0x00, 0x00}; // Zero Bytes 13-87
+  return cmd_write(CMD_CLEAR_DEVICE_ERRORS, a_error, 2);
+}
+
+static esp_err_t set_rf_frequency(uint32_t hz) {
+  uint32_t reg = (uint32_t)(((uint64_t)hz << 25) / XTAL_HZ); // 13-36 formula
+  uint8_t a_freq[4] = {
+      (uint8_t)(reg >> 24), // MSB  13-36
+      (uint8_t)(reg >> 16),
+      (uint8_t)(reg >> 8),
+      (uint8_t)(reg),
+  };
+  ESP_LOGI(TAG, "RfFreq=0x%08lX", (unsigned long)reg); // expect 0x36419999
+  return cmd_write(CMD_SET_RF_FREQUENCY, a_freq, 4);
+}
+
+// 13-42
+static esp_err_t set_mod_params(uint8_t sf, uint8_t bw, uint8_t cr,
+                                uint8_t ldro) {
+  uint8_t a_mode[4] = {sf, bw, cr, ldro};
+  return cmd_write(CMD_SET_MOD_PARAMS, a_mode, 4);
+}
+
+// 13-51
+static esp_err_t set_pkt_params(uint16_t preamble, uint8_t hdr_type,
+                                uint8_t payload_len, uint8_t crc,
+                                uint8_t inv_iq) {
+  uint8_t a_pkt[6] = {
+      (uint8_t)(preamble >> 8),   // preamble high byte
+      (uint8_t)(preamble & 0xFF), // preamble low byte
+      hdr_type,
+      payload_len,
+      crc,
+      inv_iq,
+  };
+  return cmd_write(CMD_SET_PKT_PARAMS, a_pkt, 6);
+}
+
+static esp_err_t set_buffer_base(uint8_t tx_base, uint8_t rx_base) {
+  uint8_t a_base[2] = {tx_base, rx_base};
+  return cmd_write(CMD_SET_BUF_BASE, a_base, 2);
+}
+
+static esp_err_t set_dio_irq(uint16_t irq, uint16_t dio1, uint16_t dio2,
+                             uint16_t dio3) {
+  uint8_t a_irq[8] = {irq >> 8,  irq & 0xFF,  dio1 >> 8, dio1 & 0xFF,
+                      dio2 >> 8, dio2 & 0xFF, dio3 >> 8, dio3 & 0xFF};
+  return cmd_write(CMD_SET_DIO_IRQ, a_irq, 8);
+}
+
+static esp_err_t apply_tx_clamp_fix(void) {
+  uint8_t v;
+  esp_err_t err = lora_phy_read_reg(REG_TX_CLAMP_CONFIG, &v);
+  if (err != ESP_OK)
+    return err;
+  ESP_LOGI(TAG, "TxClampConfig before: 0x%02X", v); // expect 0xC8
+  v |= TX_CLAMP_MASK;
+  err = lora_phy_write_reg(REG_TX_CLAMP_CONFIG, &v, 1);
+  if (err != ESP_OK)
+    return err;
+  err = lora_phy_read_reg(REG_TX_CLAMP_CONFIG, &v);
+  ESP_LOGI(TAG, "TxClampConfig after:  0x%02X", v); // expect 0xDE
+  return err;
+}
+
 esp_err_t lora_phy_init(void) {
   ESP_RETURN_ON_ERROR(lora_phy_gpio_setup(), TAG, "gpio setup");
   ESP_RETURN_ON_ERROR(lora_phy_spi_setup(), TAG, "spi setup");
@@ -260,6 +385,57 @@ esp_err_t lora_phy_init(void) {
     ESP_LOGE(TAG, "Not in standby after init Status= 0x%02X", lora_status);
     return ESP_FAIL;
   }
+
+  uint8_t pkt_type;
+
+  ESP_RETURN_ON_ERROR(get_packet_type(&pkt_type), TAG, " get packet type");
+  ESP_LOGI(TAG, "packet type before set: 0x%02X", pkt_type);
+
+  ESP_RETURN_ON_ERROR(set_packet_type(PACKET_TYPE_LORA), TAG,
+                      "set packet type");
+
+  ESP_RETURN_ON_ERROR(get_packet_type(&pkt_type), TAG,
+                      "get packet type - post set");
+  if (pkt_type != PACKET_TYPE_LORA) {
+    ESP_LOGE(TAG, "packet type read-back 0x%02X, expected 0x%02X", pkt_type,
+             PACKET_TYPE_LORA);
+    return ESP_FAIL;
+  }
+
+  uint16_t device_err;
+
+  ESP_RETURN_ON_ERROR(get_device_errors(&device_err), TAG, "device errors");
+  ESP_LOGI(TAG, "device errors before calibrate: 0x%04X", device_err);
+
+  if (device_err != 0) {
+    ESP_RETURN_ON_ERROR(clear_device_errors(), TAG, "clear device errors");
+    ESP_RETURN_ON_ERROR(get_device_errors(&device_err), TAG,
+                        "device errors (re-read)");
+    ESP_LOGI(TAG, "device errors after clear: 0x%04X", device_err); // expect 0
+  }
+
+  ESP_RETURN_ON_ERROR(calibrate_image(0xD7, 0xDB), TAG, "calibrate image");
+
+  ESP_RETURN_ON_ERROR(get_device_errors(&device_err), TAG,
+                      "device errors (after)");
+  if (device_err & IMG_CALIB_ERR_BIT) {
+    ESP_LOGE(TAG, "image calibration error, OpError=0x%04X", device_err);
+    return ESP_FAIL;
+  }
+
+  ESP_RETURN_ON_ERROR(set_rf_frequency(LORA_FREQ_HZ), TAG, "set rf frequency");
+
+  ESP_RETURN_ON_ERROR(set_mod_params(LORA_SF, LORA_BW, LORA_CR, LORA_LDRO), TAG,
+                      "mod params");
+
+  ESP_RETURN_ON_ERROR(set_pkt_params(LORA_PREAMBLE, LORA_HDR_EXPLICIT,
+                                     PHY_MAX_FRAME, LORA_CRC_ON,
+                                     LORA_IQ_STANDARD),
+                      TAG, "pkt params");
+
+  ESP_RETURN_ON_ERROR(set_buffer_base(0x00, 0x00), TAG, "buffer base");
+  ESP_RETURN_ON_ERROR(set_dio_irq(IRQ_MASK_ALL, 0, 0, 0), TAG, "dio irq");
+  ESP_RETURN_ON_ERROR(apply_tx_clamp_fix(), TAG, "tx clamp");
 
   return ESP_OK;
 }
