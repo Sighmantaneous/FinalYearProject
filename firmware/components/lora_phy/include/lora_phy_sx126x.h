@@ -16,5 +16,5 @@ esp_err_t lora_phy_get_status(uint8_t *status);
 esp_err_t lora_phy_read_reg(uint16_t addr, uint8_t *val);
 esp_err_t lora_phy_write_reg(uint16_t addr, const uint8_t *data, size_t n);
 esp_err_t lora_phy_set_standby(uint8_t cfg);
-
+esp_err_t lora_phy_init(void);
 #endif

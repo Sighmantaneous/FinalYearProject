@@ -2,7 +2,9 @@
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
+#include "esp_check.h"
 #include "esp_err.h"
+#include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "hal/spi_types.h"
@@ -28,7 +30,17 @@
 #define CMD_WRITE_REG 0x0D
 #define CMD_SET_STANDBY 0x80
 
+#define CMD_SET_PACKET_TYPE 0x8A
+#define CMD_GET_PACKET_TYPE 0x11
+#define CMD_CALIBRATE_IMAGE 0x98
+#define CMD_SET_RF_FREQUENCY 0x86
+#define CMD_SET_MOD_PARAMS 0x8B
+#define CMD_SET_PKT_PARAMS 0x8C
+#define CMD_SET_BUF_BASE 0x8F
+#define CMD_SET_DIO_IRQ 0x08
+
 static spi_device_handle_t radio;
+static const char *TAG = "lora_phy";
 
 #define LORA_PHY_BUF_LEN (PHY_MAX_FRAME + 3) // PHY_MAX_FRAME + READBUF_OVERHEAD
 static uint8_t spi_tx_buf[LORA_PHY_BUF_LEN];
@@ -63,6 +75,8 @@ static esp_err_t radio_trans(const uint8_t *tx, uint8_t *rx, size_t len) {
   };
   return spi_device_polling_transmit(radio, &t);
 }
+
+/***************HELPERS******************* */
 
 // rx[1] is the status byte; bits 3:1 = command status (Table 13-76)
 static esp_err_t check_status(uint8_t status) {
@@ -231,4 +245,21 @@ esp_err_t lora_phy_write_reg(uint16_t addr, const uint8_t *data, size_t n) {
 
 esp_err_t lora_phy_set_standby(uint8_t cfg) {
   return cmd_write(CMD_SET_STANDBY, &cfg, 1);
+}
+
+esp_err_t lora_phy_init(void) {
+  ESP_RETURN_ON_ERROR(lora_phy_gpio_setup(), TAG, "gpio setup");
+  ESP_RETURN_ON_ERROR(lora_phy_spi_setup(), TAG, "spi setup");
+  ESP_RETURN_ON_ERROR(lora_phy_radio_reset(), TAG, "radio reset");
+
+  ESP_RETURN_ON_ERROR(lora_phy_set_standby(STDBY_RC), TAG, "set standby");
+
+  uint8_t lora_status;
+  ESP_RETURN_ON_ERROR(lora_phy_get_status(&lora_status), TAG, "get status");
+  if (((lora_status >> 4) & 7) != 2) {
+    ESP_LOGE(TAG, "Not in standby after init Status= 0x%02X", lora_status);
+    return ESP_FAIL;
+  }
+
+  return ESP_OK;
 }

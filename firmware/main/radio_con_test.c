@@ -36,44 +36,33 @@ static void test_sync_write(void) {
 }
 
 static void test_standby(void) {
-  uint8_t st;
+  uint8_t status;
   esp_err_t err = lora_phy_set_standby(STDBY_XOSC);
   if (err == ESP_OK) {
-    err = lora_phy_get_status(&st);
+    err = lora_phy_get_status(&status);
   }
   if (err != ESP_OK) {
     ESP_LOGE("radio", "xosc: %s", esp_err_to_name(err));
     return;
   }
-  ESP_LOGI("radio", "after STDBY_XOSC mode=%d (expect 3)", (st >> 4) & 7);
+  ESP_LOGI("radio", "after STDBY_XOSC mode=%d (expect 3)", (status >> 4) & 7);
 
   err = lora_phy_set_standby(STDBY_RC);
   if (err == ESP_OK) {
-    err = lora_phy_get_status(&st);
+    err = lora_phy_get_status(&status);
   }
   if (err != ESP_OK) {
     ESP_LOGE("radio", "rc: %s", esp_err_to_name(err));
     return;
   }
-  ESP_LOGI("radio", "after STDBY_RC mode=%d (expect 2)", (st >> 4) & 7);
+  ESP_LOGI("radio", "after STDBY_RC mode=%d (expect 2)", (status >> 4) & 7);
 }
 void radio_con_test(void) {
-
-  lora_phy_gpio_setup();
-  esp_err_t err = lora_phy_spi_setup();
-  if (err != ESP_OK) {
-    ESP_LOGE("radio", "spi_setup: %s", esp_err_to_name(err));
-    return;
-  }
-  err = lora_phy_radio_reset();
-  if (err != ESP_OK) {
-    ESP_LOGE("radio", "reset: %s", esp_err_to_name(err));
-    return;
-  }
-  uint8_t st;
-  err = lora_phy_get_status(&st);
+  esp_err_t err;
+  uint8_t status;
+  err = lora_phy_get_status(&status);
   if (err == ESP_OK) {
-    ESP_LOGI("radio", "status=0x%02X mode=%d (expect 2)", st, (st >> 4) & 7);
+    ESP_LOGI("radio", "status=0x%02X mode=%d (expect 2)", status, (status >> 4) & 7);
   } else {
     ESP_LOGE("radio", "get_status: %s", esp_err_to_name(err));
   }
