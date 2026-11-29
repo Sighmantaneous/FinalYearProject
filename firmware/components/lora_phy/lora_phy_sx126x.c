@@ -7,11 +7,15 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "hal/spi_types.h"
 #include "phy.h"
 #include "soc/clk_tree_defs.h"
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define SCK_PIN 18   // Serial clock
 #define MOSI_PIN 23  // Serial Data In
@@ -73,6 +77,14 @@
 
 #define REG_TX_CLAMP_CONFIG 0x08D8
 #define TX_CLAMP_MASK 0x1E // bits 4-1
+
+#define CMD_SET_PA_CONFIG 0x95 // 11-4
+#define CMD_SET_TX_PARAMS 0x8E
+#define CMD_SET_TX 0x83
+#define CMD_WRITE_BUFFER 0x0E
+#define CMD_GET_IRQ_STATUS 0x12
+#define CMD_CLR_IRQ_STATUS 0x02
+#define REG_TX_MODULATION 0x0889
 
 static spi_device_handle_t radio;
 static const char *TAG = "lora_phy";
@@ -372,6 +384,59 @@ static esp_err_t apply_tx_clamp_fix(void) {
   return err;
 }
 
+// 13-21
+static esp_err_t set_pa_config_14dbm(void) {
+  uint8_t a_pa[4] = {0x02, 0x02, 0x00, 0x01};
+  return cmd_write(CMD_SET_PA_CONFIG, a_pa, 4);
+}
+// 13-41
+static esp_err_t set_tx_params(int8_t power, uint8_t ramp) {
+  uint8_t a_txpa[2] = {(uint8_t)power, ramp}; // 0x16,
+  return cmd_write(CMD_SET_TX_PARAMS, a_txpa, 2);
+}
+static esp_err_t get_irq_status(uint16_t *irq) {
+  uint8_t a_irq[2];
+  esp_err_t err = cmd_read(CMD_GET_IRQ_STATUS, NULL, 0, a_irq, 2);
+  if (err == ESP_OK)
+    *irq = ((uint16_t)a_irq[0] << 8) | a_irq[1];
+  return err;
+}
+
+static esp_err_t clear_irq(uint16_t mask) {
+  uint8_t a_cirq[2] = {mask >> 8, mask & 0xFF};
+  return cmd_write(CMD_CLR_IRQ_STATUS, a_cirq, 2);
+}
+
+static esp_err_t write_buffer(uint8_t offset, const uint8_t *data, size_t n) {
+  uint8_t tmp[1 + PHY_MAX_FRAME]; // offset byte + payload
+  tmp[0] = offset;
+  memcpy(&tmp[1], data, n);
+  return cmd_write(CMD_WRITE_BUFFER, tmp, 1 + n);
+}
+
+static esp_err_t set_tx_errata(void) { // 15.1.2
+  uint8_t value;
+  esp_err_t err = lora_phy_read_reg(REG_TX_MODULATION, &value);
+  if (err != ESP_OK)
+    return err;
+  value |= (1u << 2);
+  err = lora_phy_write_reg(REG_TX_MODULATION, &value, 1);
+  if (err != ESP_OK)
+    return err;
+  err = lora_phy_read_reg(REG_TX_MODULATION,
+                          &value); // verify, status byte unreliable
+  if (err != ESP_OK)
+    return err;
+  return (value & (1u << 2)) ? ESP_OK : ESP_FAIL;
+}
+
+static void rf_switch_tx(bool tx) {
+  gpio_set_level(RX_PIN, !tx);
+  gpio_set_level(TX_PIN, tx);
+}
+
+// Lora Init
+
 esp_err_t lora_phy_init(void) {
   ESP_RETURN_ON_ERROR(lora_phy_gpio_setup(), TAG, "gpio setup");
   ESP_RETURN_ON_ERROR(lora_phy_spi_setup(), TAG, "spi setup");
@@ -425,6 +490,14 @@ esp_err_t lora_phy_init(void) {
 
   ESP_RETURN_ON_ERROR(set_rf_frequency(LORA_FREQ_HZ), TAG, "set rf frequency");
 
+  ESP_RETURN_ON_ERROR(set_pa_config_14dbm(), TAG, "pa config");
+  ESP_RETURN_ON_ERROR(set_tx_params(0x16, 0x04), TAG, "tx params");
+
+  uint8_t ocp;
+  ESP_RETURN_ON_ERROR(lora_phy_read_reg(0x08E7, &ocp), TAG, "read ocp");
+  ESP_LOGI(TAG, "OCP after SetPaConfig: 0x%02X",
+           ocp); // log it, datasheet default 0x38
+
   ESP_RETURN_ON_ERROR(set_mod_params(LORA_SF, LORA_BW, LORA_CR, LORA_LDRO), TAG,
                       "mod params");
 
@@ -436,6 +509,65 @@ esp_err_t lora_phy_init(void) {
   ESP_RETURN_ON_ERROR(set_buffer_base(0x00, 0x00), TAG, "buffer base");
   ESP_RETURN_ON_ERROR(set_dio_irq(IRQ_MASK_ALL, 0, 0, 0), TAG, "dio irq");
   ESP_RETURN_ON_ERROR(apply_tx_clamp_fix(), TAG, "tx clamp");
-
   return ESP_OK;
+}
+
+esp_err_t lora_phy_tx(const uint8_t *buf, size_t len) {
+  if (!buf || len == 0 || len > PHY_MAX_FRAME)
+    return ESP_ERR_INVALID_ARG;
+
+  esp_err_t err;
+
+  err = set_pkt_params(LORA_PREAMBLE, LORA_HDR_EXPLICIT, len, LORA_CRC_ON,
+                       LORA_IQ_STANDARD);
+  if (err != ESP_OK)
+    return err;
+
+  err = set_tx_errata();
+  if (err != ESP_OK)
+    return err;
+
+  err = write_buffer(0, buf, len);
+  if (err != ESP_OK)
+    return err;
+
+  err = clear_irq(IRQ_MASK_ALL);
+  if (err != ESP_OK)
+    return err;
+
+  // From here on the RF switch is in TX, so every path must reach the cleanup.
+  rf_switch_tx(true);
+  int64_t t0 = esp_timer_get_time();
+
+  uint8_t t[3] = {0x00, 0xFA, 0x00}; // 13-6
+  err = cmd_write(CMD_SET_TX, t, 3);
+
+  uint16_t irq = 0;
+  while (err == ESP_OK) {
+    err = get_irq_status(&irq);
+    if (err != ESP_OK)
+      break;
+
+    if (irq & (IRQ_TX_DONE | IRQ_TIMEOUT))
+      break;
+
+    if (esp_timer_get_time() - t0 > 1200000) {
+      err = ESP_ERR_TIMEOUT;
+      break;
+    }
+
+    vTaskDelay(1); // 10 ms
+  }
+  int64_t dt = esp_timer_get_time() - t0;
+
+  // Cleanup runs on success and on every failure above.
+  rf_switch_tx(false);
+  clear_irq(IRQ_MASK_ALL);
+
+  if (err == ESP_OK && (irq & IRQ_TIMEOUT))
+    err = ESP_ERR_TIMEOUT;
+
+  ESP_LOGI(TAG, "tx len=%u irq=0x%04X dt=%lld us err=%d", (unsigned)len, irq,
+           (long long)dt, err);
+  return err;
 }
