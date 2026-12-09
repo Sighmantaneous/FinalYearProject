@@ -86,6 +86,11 @@
 #define CMD_CLR_IRQ_STATUS 0x02
 #define REG_TX_MODULATION 0x0889
 
+#define CMD_SET_RX 0x82
+#define CMD_GET_RX_BUF_STATUS 0x13
+#define CMD_GET_PKT_STATUS 0x14
+#define CMD_READ_BUFFER 0x1E
+
 static spi_device_handle_t radio;
 static const char *TAG = "lora_phy";
 
@@ -128,8 +133,11 @@ static esp_err_t radio_trans(const uint8_t *tx, uint8_t *rx, size_t len) {
 // rx[1] is the status byte; bits 3:1 = command status (Table 13-76)
 static esp_err_t check_status(uint8_t status) {
   uint8_t cmd_status = (status >> 1) & 0x07;
-  if (cmd_status == 0x3 || cmd_status == 0x4 || cmd_status == 0x5)
+  if (cmd_status == 0x3 || cmd_status == 0x4 || cmd_status == 0x5) {
+    ESP_LOGW(TAG, "status check failed: raw=0x%02X mode=%u cmd=%u", status,
+             (status >> 4) & 0x07, cmd_status);
     return ESP_FAIL;
+  }
   return ESP_OK;
 }
 
@@ -435,6 +443,45 @@ static void rf_switch_tx(bool tx) {
   gpio_set_level(TX_PIN, tx);
 }
 
+// rx
+
+// 13-8, 13-9: timeout in 15.625 us steps; 0x000000 = single/no timeout,
+// 0xFFFFFF = continuous
+static esp_err_t set_rx(uint32_t timeout_steps) {
+  uint8_t a_rx[3] = {timeout_steps >> 16, timeout_steps >> 8, timeout_steps};
+  return cmd_write(CMD_SET_RX, a_rx, 3);
+}
+
+// 13-78
+static esp_err_t get_rx_buffer_status(uint8_t *len, uint8_t *start) {
+  uint8_t b[2];
+  esp_err_t err = cmd_read(CMD_GET_RX_BUF_STATUS, NULL, 0, b, 2);
+  if (err == ESP_OK) {
+    *len = b[0];
+    *start = b[1];
+  }
+  return err;
+}
+
+// 13-79  13-80
+static esp_err_t get_packet_status(uint8_t *rssi, int8_t *snr) {
+  uint8_t b[3];
+  esp_err_t err = cmd_read(CMD_GET_PKT_STATUS, NULL, 0, b, 3);
+  if (err == ESP_OK) {
+    *rssi = b[0];
+    *snr = (int8_t)b[1];
+  }
+  return err;
+}
+
+static esp_err_t read_buffer(uint8_t offset, uint8_t *out, size_t n) {
+  return cmd_read(CMD_READ_BUFFER, &offset, 1, out, n);
+}
+static void rf_switch_rx(bool rx) {
+  gpio_set_level(RX_PIN, rx);
+  gpio_set_level(TX_PIN, 0);
+}
+
 // Lora Init
 
 esp_err_t lora_phy_init(void) {
@@ -511,7 +558,7 @@ esp_err_t lora_phy_init(void) {
   ESP_RETURN_ON_ERROR(apply_tx_clamp_fix(), TAG, "tx clamp");
   return ESP_OK;
 }
-
+// LoRa tx
 esp_err_t lora_phy_tx(const uint8_t *buf, size_t len) {
   if (!buf || len == 0 || len > PHY_MAX_FRAME)
     return ESP_ERR_INVALID_ARG;
@@ -569,5 +616,84 @@ esp_err_t lora_phy_tx(const uint8_t *buf, size_t len) {
 
   ESP_LOGI(TAG, "tx len=%u irq=0x%04X dt=%lld us err=%d", (unsigned)len, irq,
            (long long)dt, err);
+  return err;
+}
+
+// LoRa rx
+esp_err_t lora_phy_rx(uint8_t *buf, size_t cap, phy_rx_info_t *info,
+                      uint32_t timeout_ms) {
+  if (!buf || !info || cap == 0 || timeout_ms == 0)
+    return ESP_ERR_INVALID_ARG;
+
+  // 1 ms = 64 steps of 15.625 us. Clamp below 0xFFFFFF (continuous).
+  uint32_t steps = timeout_ms * 64;
+  if (steps > 0xFFFFFE)
+    steps = 0xFFFFFE;
+
+  esp_err_t err;
+
+  // max-length trap: TX may have left a short length in SetPacketParams
+  err = set_pkt_params(LORA_PREAMBLE, LORA_HDR_EXPLICIT, PHY_MAX_FRAME,
+                       LORA_CRC_ON, LORA_IQ_STANDARD);
+  if (err != ESP_OK)
+    return err;
+
+  err = clear_irq(IRQ_MASK_ALL);
+  if (err != ESP_OK)
+    return err;
+
+  rf_switch_rx(true);
+  int64_t t0 = esp_timer_get_time();
+  err = set_rx(steps);
+
+  uint16_t irq = 0;
+  // chip stops its timer once a header is seen, so a long frame can run past
+  // timeout_ms; the host deadline leaves room for that (255 bytes = ~404 ms)
+  int64_t deadline_us = (int64_t)timeout_ms * 1000 + 500000;
+  while (err == ESP_OK) {
+    err = get_irq_status(&irq);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "get_irq_status failed in rx poll");
+      break;
+    }
+    if (irq & (IRQ_RX_DONE | IRQ_TIMEOUT))
+      break;
+    if (esp_timer_get_time() - t0 > deadline_us) {
+      lora_phy_set_standby(STDBY_RC); // host abort: chip would still be in RX
+      err = ESP_ERR_TIMEOUT;
+      break;
+    }
+    vTaskDelay(1);
+  }
+
+  rf_switch_rx(false); // idle state, see note below
+
+  uint8_t len = 0, start = 0, rssi = 0;
+  int8_t snr = 0;
+  if (err == ESP_OK) {
+    if (irq & IRQ_TIMEOUT)
+      err = ESP_ERR_TIMEOUT;
+    else if (irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR))
+      err = ESP_ERR_INVALID_CRC;
+  }
+  if (err == ESP_OK) {
+    err = get_rx_buffer_status(&len, &start);
+    if (err == ESP_OK && len > cap)
+      err = ESP_ERR_INVALID_SIZE;
+  }
+  if (err == ESP_OK)
+    err = read_buffer(start, buf, len);
+  if (err == ESP_OK)
+    err = get_packet_status(&rssi, &snr);
+
+  clear_irq(IRQ_MASK_ALL);
+
+  if (err == ESP_OK) {
+    info->len = len;
+    info->rssi_x2 = -(int16_t)rssi;
+    info->snr_x4 = snr;
+  }
+  ESP_LOGI(TAG, "rx irq=0x%04X len=%u rssi=%d(x0.5dBm) snr=%d(x0.25dB) err=%d",
+           irq, len, -(int)rssi, snr, err);
   return err;
 }
