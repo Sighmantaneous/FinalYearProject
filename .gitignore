@@ -33,4 +33,5 @@ node_modules/
 *.swp
 #test object files 
 firmware/test/run_tests
+firmware/test/test_packet
 *.o
